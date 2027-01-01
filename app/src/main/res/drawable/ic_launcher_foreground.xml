@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer crisp reticle ring -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M54,30a24,24 0,1 0,0.01 0z"
+        android:strokeWidth="3"
+        android:strokeColor="#FFFFFF" />
+    <!-- Inner subtle ring -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M54,42a12,12 0,1 0,0.01 0z"
+        android:strokeWidth="1.5"
+        android:strokeColor="#8E8E93" />
+    <!-- Precision crosshair ticks (top, bottom, left, right) -->
+    <path
+        android:pathData="M54,23L54,34 M54,74L54,85 M23,54L34,54 M74,54L85,54"
+        android:strokeWidth="2.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Single signature red optical dot -->
+    <path
+        android:fillColor="#FF2B2B"
+        android:pathData="M54,54m-4.5,0a4.5,4.5 0,1 1,9 0a4.5,4.5 0,1 1,-9 0" />
+</vector>
