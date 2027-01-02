@@ -67,6 +67,7 @@ data class BindConfig(
   val videoCombo: VideoCombo?,
   val videoQuality: VideoQualityPreset,
   val stabilizationEnabled: Boolean,
+  val hasActiveEffect: Boolean,
   val use50Mp: Boolean,
   val jpegQuality: JpegQualityOption,
   val flashMode: Int,
@@ -339,6 +340,12 @@ class ReticleCameraController {
         ?: combos.firstOrNull()
     } else null
 
+    val isHighSpeedVideo = config.isVideoMode && effectiveCombo?.isHighSpeed == true
+    val is4kVideo = config.isVideoMode && effectiveCombo?.resolution == VideoResolution.UHD_4K
+    // Only attach the GPU CameraEffect when an effect or LUT is actually active.
+    // When OFF, frames go zero-copy straight from ISP -> hardware H.264 encoder (silky 4K30!).
+    val attachFx = config.hasActiveEffect && !isHighSpeedVideo
+
     val aspectStrategy = if (config.isVideoMode) {
       AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
     } else {
@@ -361,9 +368,14 @@ class ReticleCameraController {
       previewResSelector
     }
 
-    val previewBuilder = Preview.Builder().setResolutionSelector(previewResSelector)
-    if (config.isVideoMode && config.stabilizationEnabled && stabSupported) {
-      runCatching { previewBuilder.setPreviewStabilizationEnabled(true) }
+    // For constrained high-speed video (120fps), let CameraX choose a valid preview surface size
+    // and never enable preview stabilization (it causes HAL session validation failures).
+    val previewBuilder = Preview.Builder()
+    if (!isHighSpeedVideo) {
+      previewBuilder.setResolutionSelector(previewResSelector)
+      if (config.isVideoMode && config.stabilizationEnabled && stabSupported) {
+        runCatching { previewBuilder.setPreviewStabilizationEnabled(true) }
+      }
     }
     val preview = previewBuilder.build().apply {
       setSurfaceProvider { request -> _surfaceRequest.value = request }
@@ -411,61 +423,124 @@ class ReticleCameraController {
 
         if (effectiveCombo.isHighSpeed) {
           snapshotAllowed = false
-          val hsConfig = HighSpeedVideoSessionConfig.Builder(vc)
+          val probeConfig = HighSpeedVideoSessionConfig.Builder(vc)
             .setPreview(preview)
             .setSlowMotionEnabled(false)
-            .setFrameRateRange(effectiveCombo.fpsRange)
             .build()
-          boundSession = hsConfig
-          provider.bindToLifecycle(lifecycleOwner, selector, hsConfig)
-        } else {
-          val fullWithFx = SessionConfig(
-            useCases = listOf(preview, vc, imageCapture),
-            frameRateRange = effectiveCombo.fpsRange,
-            effects = listOf(cameraEffect),
-          )
+          val validatedRanges = previewCameraInfo?.let {
+            runCatching { it.getSupportedFrameRateRanges(probeConfig) }.getOrNull()
+          }.orEmpty()
+          val bestRange = validatedRanges.firstOrNull { it.upper == 120 && it.lower == 120 }
+            ?: validatedRanges.firstOrNull { it.upper == 120 }
+            ?: effectiveCombo.fpsRange
+
+          val hsNormal = HighSpeedVideoSessionConfig.Builder(vc)
+            .setPreview(preview)
+            .setSlowMotionEnabled(false)
+            .setFrameRateRange(bestRange)
+            .build()
           try {
-            val c = provider.bindToLifecycle(lifecycleOwner, selector, fullWithFx)
-            boundSession = fullWithFx
-            snapshotAllowed = true
+            val c = provider.bindToLifecycle(lifecycleOwner, selector, hsNormal)
+            boundSession = hsNormal
             c
           } catch (_: Throwable) {
-            runCatching { provider.unbind(fullWithFx) }
-            val fxVideoOnly = SessionConfig(
+            runCatching { provider.unbind(hsNormal) }
+            // Retry with slow-motion playback enabled (120fps captured, 30fps playback — required by many OEM HALs).
+            val hsSlowMo = HighSpeedVideoSessionConfig.Builder(vc)
+              .setPreview(preview)
+              .setSlowMotionEnabled(true)
+              .setFrameRateRange(bestRange)
+              .build()
+            try {
+              val c = provider.bindToLifecycle(lifecycleOwner, selector, hsSlowMo)
+              boundSession = hsSlowMo
+              c
+            } catch (hsErr: Throwable) {
+              runCatching { provider.unbind(hsSlowMo) }
+              _errorMessage.value = "120fps rejected by HAL: ${hsErr.message?.take(48) ?: "unsupported"}"
+              val fallbackVideo = SessionConfig(
+                useCases = listOf(preview, vc),
+                frameRateRange = Range(30, 30),
+              )
+              boundSession = fallbackVideo
+              provider.bindToLifecycle(lifecycleOwner, selector, fallbackVideo)
+            }
+          }
+        } else {
+          val activeEffects = if (attachFx) listOf(cameraEffect) else emptyList()
+          // At 4K, skip the 3rd concurrent ImageCapture stream so Dimensity 7200 Pro stays silky smooth.
+          if (is4kVideo) {
+            val lean4kConfig = SessionConfig(
               useCases = listOf(preview, vc),
               frameRateRange = effectiveCombo.fpsRange,
-              effects = listOf(cameraEffect),
+              effects = activeEffects,
             )
             try {
-              val c = provider.bindToLifecycle(lifecycleOwner, selector, fxVideoOnly)
-              boundSession = fxVideoOnly
+              val c = provider.bindToLifecycle(lifecycleOwner, selector, lean4kConfig)
+              boundSession = lean4kConfig
               snapshotAllowed = false
               c
             } catch (_: Throwable) {
-              runCatching { provider.unbind(fxVideoOnly) }
-              val plainVideo = SessionConfig(
+              runCatching { provider.unbind(lean4kConfig) }
+              val plain4k = SessionConfig(
                 useCases = listOf(preview, vc),
                 frameRateRange = effectiveCombo.fpsRange,
               )
-              val c = provider.bindToLifecycle(lifecycleOwner, selector, plainVideo)
-              boundSession = plainVideo
+              val c = provider.bindToLifecycle(lifecycleOwner, selector, plain4k)
+              boundSession = plain4k
               snapshotAllowed = false
               c
+            }
+          } else {
+            val fullConfig = SessionConfig(
+              useCases = listOf(preview, vc, imageCapture),
+              frameRateRange = effectiveCombo.fpsRange,
+              effects = activeEffects,
+            )
+            try {
+              val c = provider.bindToLifecycle(lifecycleOwner, selector, fullConfig)
+              boundSession = fullConfig
+              snapshotAllowed = true
+              c
+            } catch (_: Throwable) {
+              runCatching { provider.unbind(fullConfig) }
+              val videoOnlyFx = SessionConfig(
+                useCases = listOf(preview, vc),
+                frameRateRange = effectiveCombo.fpsRange,
+                effects = activeEffects,
+              )
+              try {
+                val c = provider.bindToLifecycle(lifecycleOwner, selector, videoOnlyFx)
+                boundSession = videoOnlyFx
+                snapshotAllowed = false
+                c
+              } catch (_: Throwable) {
+                runCatching { provider.unbind(videoOnlyFx) }
+                val plainVideo = SessionConfig(
+                  useCases = listOf(preview, vc),
+                  frameRateRange = effectiveCombo.fpsRange,
+                )
+                val c = provider.bindToLifecycle(lifecycleOwner, selector, plainVideo)
+                boundSession = plainVideo
+                snapshotAllowed = false
+                c
+              }
             }
           }
         }
       } else {
-        val photoWithFx = SessionConfig(
+        val activeEffects = if (attachFx) listOf(cameraEffect) else emptyList()
+        val photoConfig = SessionConfig(
           useCases = listOf(preview, imageCapture),
-          effects = listOf(cameraEffect),
+          effects = activeEffects,
         )
         try {
-          val c = provider.bindToLifecycle(lifecycleOwner, selector, photoWithFx)
-          boundSession = photoWithFx
+          val c = provider.bindToLifecycle(lifecycleOwner, selector, photoConfig)
+          boundSession = photoConfig
           snapshotAllowed = true
           c
         } catch (_: Throwable) {
-          runCatching { provider.unbind(photoWithFx) }
+          runCatching { provider.unbind(photoConfig) }
           val plainPhoto = SessionConfig(preview, imageCapture)
           boundSession = plainPhoto
           snapshotAllowed = true
@@ -782,33 +857,38 @@ class ReticleCameraController {
       }
     }
 
-    val hsCaps = runCatching { Recorder.getHighSpeedVideoCapabilities(cameraInfo) }.getOrNull()
-    if (hsCaps != null) {
-      val hsResolutions = hsCaps.getSupportedQualities(DynamicRange.SDR)
-        .mapNotNull { VideoResolution.fromQuality(it) }
-      val hsMap = chars?.getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-      val hsSizes = runCatching { hsMap?.highSpeedVideoSizes.orEmpty() }.getOrDefault(emptyArray())
+    // High-speed 120fps discovery:
+    // 1) Try CameraX Recorder.getHighSpeedVideoCapabilities
+    // 2) ALSO directly inspect Camera2 SCALER_STREAM_CONFIGURATION_MAP.highSpeedVideoSizes
+    //    because several MediaTek / Nothing OS builds expose 1080p120 there even when CameraX
+    //    returns null/empty from getHighSpeedVideoCapabilities.
+    val streamMap = chars?.getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+    val hsSizes = runCatching { streamMap?.highSpeedVideoSizes.orEmpty() }.getOrDefault(emptyArray())
 
-      for (res in hsResolutions) {
-        val targetW = when (res) {
-          VideoResolution.UHD_4K -> 3840
-          VideoResolution.FHD_1080P -> 1920
-          VideoResolution.HD_720P -> 1280
+    val hsCaps = runCatching { Recorder.getHighSpeedVideoCapabilities(cameraInfo) }.getOrNull()
+    val candidateHsResolutions = buildSet {
+      hsCaps?.getSupportedQualities(DynamicRange.SDR)?.mapNotNullTo(this) { VideoResolution.fromQuality(it) }
+      hsSizes.forEach { sz ->
+        when {
+          sz.width == 1920 && sz.height == 1080 -> add(VideoResolution.FHD_1080P)
+          sz.width == 1280 && sz.height == 720 -> add(VideoResolution.HD_720P)
         }
-        val targetH = when (res) {
-          VideoResolution.UHD_4K -> 2160
-          VideoResolution.FHD_1080P -> 1080
-          VideoResolution.HD_720P -> 720
-        }
-        val matchingSize = hsSizes.firstOrNull { it.width == targetW && it.height == targetH }
-        val hsRanges = if (matchingSize != null) {
-          runCatching { hsMap?.getHighSpeedVideoFpsRangesFor(matchingSize).orEmpty() }.getOrDefault(emptyArray())
-        } else emptyArray()
-        val range120 = hsRanges.firstOrNull { it.upper == 120 && it.lower == 120 }
-          ?: hsRanges.firstOrNull { it.upper == 120 }
-        if (range120 != null && result.none { it.resolution == res && it.fps == VideoFps.FPS_120 }) {
-          result += VideoCombo(res, VideoFps.FPS_120, isHighSpeed = true, fpsRange = range120)
-        }
+      }
+    }
+
+    for (res in candidateHsResolutions) {
+      val targetW = if (res == VideoResolution.FHD_1080P) 1920 else 1280
+      val targetH = if (res == VideoResolution.FHD_1080P) 1080 else 720
+      val matchingSize = hsSizes.firstOrNull { it.width == targetW && it.height == targetH }
+      val hsRanges = if (matchingSize != null) {
+        runCatching { streamMap?.getHighSpeedVideoFpsRangesFor(matchingSize).orEmpty() }.getOrDefault(emptyArray())
+      } else emptyArray()
+      val range120 = hsRanges.firstOrNull { it.upper == 120 && it.lower == 120 }
+        ?: hsRanges.firstOrNull { it.upper == 120 }
+        ?: aeFpsRanges.firstOrNull { it.upper == 120 }
+
+      if (range120 != null && result.none { it.resolution == res && it.fps == VideoFps.FPS_120 }) {
+        result += VideoCombo(res, VideoFps.FPS_120, isHighSpeed = true, fpsRange = range120)
       }
     }
 

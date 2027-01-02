@@ -44,6 +44,7 @@ data class VideoCombo(
   val fps: VideoFps,
   val isHighSpeed: Boolean,
   val fpsRange: Range<Int>,
+  val isSlowMotion: Boolean = false,
 ) {
   val key: String get() = "${resolution.name}_${fps.value}"
   val badge: String get() = "${resolution.shortLabel}·${fps.label}"

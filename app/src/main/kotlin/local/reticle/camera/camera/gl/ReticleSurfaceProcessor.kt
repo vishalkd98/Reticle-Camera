@@ -11,6 +11,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.view.Surface
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.SurfaceOutput
@@ -31,7 +32,7 @@ import java.util.concurrent.Executor
  */
 class ReticleSurfaceProcessor : SurfaceProcessor {
 
-  private val glThread = HandlerThread("ReticleGL").apply { start() }
+  private val glThread = HandlerThread("ReticleGL", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
   private val glHandler = Handler(glThread.looper)
   val glExecutor: Executor = Executor { cmd ->
     if (!released) glHandler.post(cmd)
@@ -167,10 +168,17 @@ class ReticleSurfaceProcessor : SurfaceProcessor {
     }
 
     val timestampNs = st.timestamp
+    val mode = effectMode
+    val strength = effectStrength
+    val useLut = mode == MODE_LUT
 
+    var lastBoundSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     for ((output, target) in outputSurfaces.entries) {
-      if (!EGL14.eglMakeCurrent(eglDisplay, target.eglSurface, target.eglSurface, eglContext)) {
-        continue
+      if (target.eglSurface !== lastBoundSurface) {
+        if (!EGL14.eglMakeCurrent(eglDisplay, target.eglSurface, target.eglSurface, eglContext)) {
+          continue
+        }
+        lastBoundSurface = target.eglSurface
       }
       output.updateTransformMatrix(finalMatrix, baseMatrix)
 
@@ -180,14 +188,16 @@ class ReticleSurfaceProcessor : SurfaceProcessor {
       GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
       GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, inputTexId)
 
-      GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
-      GLES20.glUniform1i(uLutTexLoc, 1)
+      if (useLut) {
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
+        GLES20.glUniform1i(uLutTexLoc, 1)
+        GLES20.glUniform1f(uLutSizeLoc, lutSizeUniformVal)
+      }
 
       GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, finalMatrix, 0)
-      GLES20.glUniform1i(uEffectModeLoc, effectMode)
-      GLES20.glUniform1f(uStrengthLoc, effectStrength)
-      GLES20.glUniform1f(uLutSizeLoc, lutSizeUniformVal)
+      GLES20.glUniform1i(uEffectModeLoc, mode)
+      GLES20.glUniform1f(uStrengthLoc, strength)
 
       GLES20.glEnableVertexAttribArray(aPosLoc)
       GLES20.glVertexAttribPointer(aPosLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)

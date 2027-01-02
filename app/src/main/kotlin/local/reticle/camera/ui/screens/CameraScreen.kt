@@ -130,12 +130,9 @@ fun CameraScreen(
   val stabSupported by viewModel.cameraController.isStabilizationSupported.collectAsStateWithLifecycle()
   val canTakeSnapshot by viewModel.cameraController.canTakeSnapshot.collectAsStateWithLifecycle()
   val recordingPhase by viewModel.cameraController.recordingPhase.collectAsStateWithLifecycle()
-  val recordingNanos by viewModel.cameraController.recordingDurationNanos.collectAsStateWithLifecycle()
-  val recordingBytes by viewModel.cameraController.recordingBytes.collectAsStateWithLifecycle()
   val cameraError by viewModel.cameraController.errorMessage.collectAsStateWithLifecycle()
 
   val iconRotation by rememberIconRotationDegrees()
-  val horizonRoll by rememberHorizonRollDegrees(enabled = uiState.showLevel && uiState.hasCameraPermission)
   val lifecycleOwner = LocalLifecycleOwner.current
   val context = LocalContext.current
   val view = LocalView.current
@@ -176,6 +173,7 @@ fun CameraScreen(
     uiState.selectedVideoCombo?.key,
     uiState.videoQualityPreset,
     uiState.stabilizationEnabled,
+    uiState.hasActiveEffect,
     uiState.isHighRes50MpSelected,
     uiState.jpegQuality,
   ) {
@@ -190,6 +188,7 @@ fun CameraScreen(
         videoCombo = uiState.selectedVideoCombo,
         videoQuality = uiState.videoQualityPreset,
         stabilizationEnabled = uiState.stabilizationEnabled,
+        hasActiveEffect = uiState.hasActiveEffect,
         use50Mp = uiState.isHighRes50MpSelected,
         jpegQuality = uiState.jpegQuality,
         flashMode = uiState.flashSetting.cameraXMode,
@@ -252,10 +251,9 @@ fun CameraScreen(
       RuleOfThirdsGrid(modifier = Modifier.fillMaxSize())
     }
 
-    // Live horizon level indicator
-    if (uiState.showLevel && !horizonRoll.isNaN()) {
+    // Live horizon level indicator (isolated sensor state so CameraScreen doesn't recompose)
+    if (uiState.showLevel) {
       HorizonLevelOverlay(
-        rollDegrees = horizonRoll,
         modifier = Modifier.align(Alignment.Center),
       )
     } else {
@@ -361,8 +359,8 @@ fun CameraScreen(
     if (isRecordingOrPaused) {
       RecordingTopBar(
         phase = recordingPhase,
-        durationNanos = recordingNanos,
-        bytesRecorded = recordingBytes,
+        durationNanosFlow = viewModel.cameraController.recordingDurationNanos,
+        bytesRecordedFlow = viewModel.cameraController.recordingBytes,
         audioEnabled = uiState.audioEnabled,
         hasFlashUnit = hasFlashUnit,
         torchOn = isTorchOn || uiState.flashSetting.usesTorch,
@@ -1032,9 +1030,13 @@ private fun SmallChipPill(
 
 @Composable
 private fun HorizonLevelOverlay(
-  rollDegrees: Float,
   modifier: Modifier = Modifier,
 ) {
+  val rollDegrees by rememberHorizonRollDegrees(enabled = true)
+  if (rollDegrees.isNaN()) {
+    CenterReticleMark(modifier = modifier.size(34.dp))
+    return
+  }
   val isLevel = abs(rollDegrees) <= 1.5f
   val lineColor = if (isLevel) ReticleColors.Red else Color.White.copy(alpha = 0.55f)
   Canvas(modifier = modifier.size(width = 128.dp, height = 40.dp)) {
@@ -1131,8 +1133,8 @@ private fun FocusReticleRing(
 @Composable
 private fun RecordingTopBar(
   phase: RecordingPhase,
-  durationNanos: Long,
-  bytesRecorded: Long,
+  durationNanosFlow: kotlinx.coroutines.flow.StateFlow<Long>,
+  bytesRecordedFlow: kotlinx.coroutines.flow.StateFlow<Long>,
   audioEnabled: Boolean,
   hasFlashUnit: Boolean,
   torchOn: Boolean,
@@ -1141,6 +1143,8 @@ private fun RecordingTopBar(
   onToggleTorch: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val durationNanos by durationNanosFlow.collectAsStateWithLifecycle()
+  val bytesRecorded by bytesRecordedFlow.collectAsStateWithLifecycle()
   val totalSec = durationNanos / 1_000_000_000L
   val mm = totalSec / 60
   val ss = totalSec % 60
